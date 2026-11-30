@@ -1,0 +1,876 @@
+/* =====================================================================
+   AGC video autónomo — Worker de Cloudflare (SIN dependencias)
+   Navegador real en la nube (Browser Run) controlado por CDP crudo.
+   Port de la lógica de OpenBrowser: bucle observar -> decidir -> actuar,
+   acciones, detección de estancamiento, límite de pasos, conteo de tokens.
+   Extra: wait_for_generation (revisa cada N segundos SIN gastar tokens).
+
+   Requisitos en Cloudflare:
+     1) Binding de tipo Browser con nombre de variable: BROWSER
+     2) Secreto (Secret) llamado: ACCESS_KEY   (tu clave de acceso)
+     3) Opcional: variable ALLOW_ORIGIN (ej: https://mi-sitio.pages.dev)
+   Rutas:  GET /health · POST /llm · POST /run (SSE) · GET /proxy?u=URL
+   ===================================================================== */
+
+const VERSION = "1.0.0";
+
+/* ------------------------------ utilidades ------------------------------ */
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const clamp = (n, a, b) => Math.max(a, Math.min(b, Number.isFinite(+n) ? +n : a));
+
+function corsHeaders(env, req) {
+  const o = env.ALLOW_ORIGIN || "*";
+  return {
+    "Access-Control-Allow-Origin": o,
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "content-type, x-access-key",
+    "Access-Control-Max-Age": "86400",
+    Vary: "Origin",
+  };
+}
+function json(env, req, obj, status = 200) {
+  return new Response(JSON.stringify(obj), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8", ...corsHeaders(env, req) },
+  });
+}
+function authOk(env, req) {
+  if (!env.ACCESS_KEY) return false; // sin clave configurada = cerrado (evita que otros gasten tu navegador)
+  const k = req.headers.get("x-access-key") || "";
+  if (k.length !== String(env.ACCESS_KEY).length) return false;
+  let d = 0;
+  for (let i = 0; i < k.length; i++) d |= k.charCodeAt(i) ^ String(env.ACCESS_KEY).charCodeAt(i);
+  return d === 0;
+}
+function hostOf(u) {
+  try { return new URL(u).hostname.toLowerCase(); } catch (e) { return ""; }
+}
+function hostAllowed(url, allowed) {
+  if (!allowed || !allowed.length) return true;
+  const h = hostOf(url);
+  if (!h) return false;
+  return allowed.some((a) => {
+    a = String(a || "").toLowerCase().replace(/^https?:\/\//, "").replace(/\/.*$/, "");
+    return a && (h === a || h.endsWith("." + a));
+  });
+}
+function safeHttpUrl(u, env) {
+  try {
+    const x = new URL(u);
+    if (x.protocol === "https:") return x.toString();
+    if (x.protocol === "http:" && env && env.DEV === "1") return x.toString();
+  } catch (e) {}
+  return null;
+}
+
+/* ------------------------------ cliente LLM ------------------------------ */
+/* brain: {kind:"openai"|"anthropic", baseUrl, model, apiKey}
+   messages: [{role:"system"|"user"|"assistant", content:string | [{type:"text",text},{type:"image",b64,mime}]}] */
+async function callLLM(brain, messages, opts = {}, env) {
+  if (!brain || !brain.apiKey || !brain.model) throw new Error("cerebro incompleto (falta clave o modelo)");
+  const kind = brain.kind === "anthropic" ? "anthropic" : "openai";
+  const base = String(brain.baseUrl || (kind === "anthropic" ? "https://api.anthropic.com" : "")).replace(/\/+$/, "");
+  const safe = safeHttpUrl(base, env);
+  if (!safe) throw new Error("la URL del cerebro debe empezar por https://");
+  let url, headers, body;
+  if (kind === "anthropic") {
+    url = base.replace(/\/v1$/, "") + "/v1/messages";
+    headers = { "content-type": "application/json", "x-api-key": brain.apiKey, "anthropic-version": "2023-06-01" };
+    const sys = messages.filter((m) => m.role === "system").map((m) => (typeof m.content === "string" ? m.content : "")).join("\n\n");
+    const msgs = messages.filter((m) => m.role !== "system").map((m) => ({
+      role: m.role === "assistant" ? "assistant" : "user",
+      content: typeof m.content === "string" ? m.content : m.content.map((p) =>
+        p.type === "image" ? { type: "image", source: { type: "base64", media_type: p.mime || "image/jpeg", data: p.b64 } } : { type: "text", text: p.text }),
+    }));
+    body = { model: brain.model, max_tokens: opts.maxTokens || 2048, temperature: opts.temperature ?? 0.2, messages: msgs };
+    if (sys) body.system = sys;
+  } else {
+    url = base + "/chat/completions";
+    headers = { "content-type": "application/json", authorization: "Bearer " + brain.apiKey };
+    if (/openrouter\.ai/.test(base)) { headers["HTTP-Referer"] = "https://agc.local"; headers["X-Title"] = "AGC video autonomo"; }
+    const msgs = messages.map((m) => ({
+      role: m.role,
+      content: typeof m.content === "string" ? m.content : m.content.map((p) =>
+        p.type === "image" ? { type: "image_url", image_url: { url: "data:" + (p.mime || "image/jpeg") + ";base64," + p.b64 } } : { type: "text", text: p.text }),
+    }));
+    body = { model: brain.model, messages: msgs, temperature: opts.temperature ?? 0.2, max_tokens: opts.maxTokens || 2048 };
+  }
+  let lastErr;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const ac = new AbortController();
+    const to = setTimeout(() => ac.abort(), 90000);
+    try {
+      const r = await fetch(url, { method: "POST", headers, body: JSON.stringify(body), signal: ac.signal });
+      const txt = await r.text();
+      if (r.status === 429 || r.status >= 500) { lastErr = new Error("LLM " + r.status + ": " + txt.slice(0, 200)); await sleep(1500 * (attempt + 1) + (r.status === 429 ? 2500 : 0)); continue; }
+      if (!r.ok) throw new Error("LLM " + r.status + ": " + txt.slice(0, 300));
+      let j; try { j = JSON.parse(txt); } catch (e) { throw new Error("respuesta del LLM no es JSON: " + txt.slice(0, 120)); }
+      if (kind === "anthropic") {
+        const t = (j.content || []).map((c) => c.text || "").join("");
+        return { text: t, usage: { in: j.usage?.input_tokens || 0, out: j.usage?.output_tokens || 0 } };
+      }
+      const t = j.choices?.[0]?.message?.content;
+      const text = Array.isArray(t) ? t.map((c) => c.text || "").join("") : String(t ?? "");
+      return { text, usage: { in: j.usage?.prompt_tokens || 0, out: j.usage?.completion_tokens || 0 } };
+    } catch (e) {
+      lastErr = e.name === "AbortError" ? new Error("el LLM tardó más de 90 s") : e;
+      if (/LLM 4\d\d/.test(String(lastErr.message)) && !/LLM 429/.test(String(lastErr.message))) break;
+    } finally { clearTimeout(to); }
+  }
+  throw lastErr || new Error("falló la llamada al LLM");
+}
+
+/* ------------------------------ cliente CDP ------------------------------ */
+class CDP {
+  constructor(socket) {
+    this.s = socket; this.id = 0; this.pending = new Map(); this.closed = false;
+    socket.addEventListener("message", (ev) => {
+      let m; try { m = JSON.parse(typeof ev.data === "string" ? ev.data : new TextDecoder().decode(ev.data)); } catch (e) { return; }
+      if (m.id && this.pending.has(m.id)) {
+        const p = this.pending.get(m.id); this.pending.delete(m.id); clearTimeout(p.t);
+        if (m.error) p.rej(new Error(m.error.message || "CDP error")); else p.res(m.result || {});
+      }
+    });
+    socket.addEventListener("close", () => {
+      this.closed = true;
+      for (const [, p] of this.pending) { clearTimeout(p.t); p.rej(new Error("conexión CDP cerrada")); }
+      this.pending.clear();
+    });
+  }
+  send(method, params = {}, sessionId, timeout = 30000) {
+    return new Promise((res, rej) => {
+      if (this.closed) return rej(new Error("conexión CDP cerrada"));
+      const id = ++this.id;
+      const t = setTimeout(() => { this.pending.delete(id); rej(new Error('CDP "' + method + '" tardó demasiado')); }, timeout);
+      this.pending.set(id, { res, rej, t });
+      const msg = { id, method, params };
+      if (sessionId) msg.sessionId = sessionId;
+      try { this.s.send(JSON.stringify(msg)); } catch (e) { clearTimeout(t); this.pending.delete(id); rej(e); }
+    });
+  }
+  close() { try { this.s.close(); } catch (e) {} }
+}
+
+/* ------------------------------ JS inyectado en la página ------------------------------ */
+/* Snapshot de elementos interactivos (equivale a snapshot-builder + interactive-elements + layer-order) */
+const SNAPSHOT_JS = `(() => {
+  const MAX = 140;
+  document.querySelectorAll('[data-agc]').forEach(e => e.removeAttribute('data-agc'));
+  const prev = window.__agcPrev || {};
+  const next = {};
+  const sel = 'a[href],button,input:not([type=hidden]),select,textarea,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[role=menuitem],[role=option],[role=switch],[role=combobox],[contenteditable=""],[contenteditable=true],[onclick],[tabindex]:not([tabindex="-1"]),video,label[for]';
+  const vw = innerWidth, vh = innerHeight;
+  const out = []; let idx = 1;
+  const seen = new Set();
+  for (const el of document.querySelectorAll(sel)) {
+    if (seen.has(el)) continue; seen.add(el);
+    const cs = getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || +cs.opacity === 0) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) continue;
+    const inView = r.bottom > 0 && r.right > 0 && r.top < vh && r.left < vw;
+    if (!inView) continue;
+    const cx = Math.min(vw - 1, Math.max(0, r.left + r.width / 2)), cy = Math.min(vh - 1, Math.max(0, r.top + r.height / 2));
+    const top = document.elementFromPoint(cx, cy);
+    if (top && !(top === el || el.contains(top) || top.contains(el))) continue;
+    const tag = el.tagName.toLowerCase();
+    let text = (el.getAttribute('aria-label') || el.innerText || el.value || el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('alt') || el.getAttribute('name') || '').replace(/\\s+/g, ' ').trim().slice(0, 90);
+    const a = [];
+    const type = el.getAttribute('type'); if (type) a.push("type='" + type + "'");
+    const role = el.getAttribute('role'); if (role) a.push("role='" + role + "'");
+    if (tag === 'a') { try { const u = new URL(el.href, location.href); a.push("href='" + (u.origin === location.origin ? u.pathname + u.search : u.origin + u.pathname).slice(0, 80) + "'"); } catch (e) {} }
+    if (tag === 'input' || tag === 'textarea') { const ph = el.getAttribute('placeholder'); if (ph && ph !== text) a.push("placeholder='" + ph.slice(0, 40) + "'"); if (type === 'checkbox' || type === 'radio') a.push(el.checked ? 'checked' : 'unchecked'); else if (el.value) a.push("value='" + String(el.value).slice(0, 40) + "'"); }
+    if (tag === 'select') { const so = el.options[el.selectedIndex]; a.push('options=' + el.options.length); if (so) a.push("selected='" + so.text.slice(0, 30) + "'"); text = text || (so ? so.text : ''); }
+    if (el.disabled) a.push('disabled');
+    if (tag === 'a' && el.getAttribute('target') === '_blank') el.setAttribute('target', '_self');
+    const key = tag + '|' + text + '|' + (el.getAttribute('href') || '');
+    next[key] = 1;
+    el.setAttribute('data-agc', String(idx));
+    out.push({ i: idx, tag, text, attrs: a.join(' '), isNew: !prev[key] && Object.keys(prev).length > 0 });
+    idx++;
+    if (idx > MAX) break;
+  }
+  window.__agcPrev = next;
+  const body = document.body ? (document.body.innerText || '') : '';
+  const norm = body.replace(/[ \\t]+/g, ' ').replace(/\\n{3,}/g, '\\n\\n').trim();
+  const vids = [...document.querySelectorAll('video')].map(v => ({ src: v.currentSrc || v.src || (v.querySelector('source') ? v.querySelector('source').src : ''), dur: v.duration || 0 })).filter(v => v.src);
+  const dls = [...document.querySelectorAll('a[download],a[href]')].map(a => a.href).filter(h => /\\.(mp4|webm|mov|m4v|gif|png|jpe?g|zip)(\\?|#|$)/i.test(h)).slice(0, 8);
+  const de = document.scrollingElement || document.documentElement;
+  return { url: location.href, title: document.title, scrollY: Math.round(de.scrollTop), scrollH: de.scrollHeight, vh, vw, elements: out, text: norm.slice(0, 12000), textLen: norm.length, videos: vids.slice(0, 6), downloads: dls };
+})()`;
+
+const OVERRIDE_OPEN_JS = `(() => { try { window.open = function (u) { if (u) location.href = u; return null; }; } catch (e) {} })();`;
+
+function fmtElements(snap) {
+  if (!snap.elements.length) return "(no hay elementos interactivos visibles)";
+  return snap.elements.map((e) => (e.isNew ? "*" : "") + "[" + e.i + "]<" + e.tag + (e.attrs ? " " + e.attrs : "") + ">" + e.text + "</" + e.tag + ">").join("\n");
+}
+function strHash(s) {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return (h >>> 0).toString(36);
+}
+/* huella para vigilar una generación: ignora números (porcentajes, contadores) para no despertar al LLM por cada tick */
+function genFingerprint(snap) {
+  const words = (snap.text || "").slice(0, 3000).replace(/\d+/g, "#").replace(/\s+/g, " ");
+  return strHash(JSON.stringify({ u: snap.url.split("#")[0], v: snap.videos.map((v) => v.src), d: snap.downloads, w: words }));
+}
+
+/* ------------------------------ instrucciones del agente (port de instructions.md) ------------------------------ */
+const ACTIONS_DOC = `Acciones disponibles (campo "action"):
+- navigate {url}: ir a una URL (cambia la página; ponla última).
+- web_search / search {query, engine?: google|duckduckgo|bing}: buscar en la web (cambia la página).
+- back {}: volver atrás.
+- tap {index, clickCount?} o {coordinateX, coordinateY}: clic en un elemento indexado.
+- type_text {index, text, clearFirst?: true, pressEnter?: false}: escribir en un campo.
+- press_keys {keys}: teclas, ej "Enter", "Escape", "Control+a", "PageDown".
+- scroll {direction: up|down, pages?: 0.5, amount?: px, index?}: desplazar la página (o un elemento).
+- scroll_to {text}: desplazar hasta un texto de la página.
+- find {query}: lista elementos indexados cuyo texto coincide.
+- select / pick_option {index, value | optionText}: elegir opción de un <select>. list_options {index}: ver opciones.
+- extract / extract_structured / read_page {goal?}: devuelve el texto completo de la página (también lo no visible).
+- capture {fullPage?}: captura de pantalla (se la mostrás al usuario; con visión también a vos).
+- new_tab {url} · focus_tab {tabIndex} · close_tab {tabIndex?}: pestañas.
+- wait {seconds: 3}: esperar 1-30 s a que cargue algo.
+- wait_for_generation {pollSec?: 60, maxMinutes?: 20}: ESPERA INTELIGENTE para sitios de generación/edición de video: revisa la página cada pollSec segundos SIN consultarte y solo te despierta cuando algo cambió (video listo, botón de descarga, error) o se acabó el tiempo. Usala en vez de preguntar paso a paso mientras renderiza.
+- save_file {url?, name?}: guarda en el almacén del usuario un archivo (video/imagen) por URL; sin url usa el primer video o enlace de descarga detectado.
+- request_human {reason}: PIDE AYUDA AL USUARIO cuando hay algo que no podés hacer vos (captcha que no se resuelve, verificación de identidad o de correo, inicio de sesión con Google, código SMS, pago). Se muestra el navegador, el usuario lo resuelve a mano y al terminar vuelve a automático; tu tarea continúa desde la página que quede. Usala sola, como única acción, y explicá en reason qué debe hacer.
+- upload {index, file}: sube a la web un archivo que el usuario adjuntó en el chat (ver <archivos_del_usuario>). index es el botón o campo de "subir archivo" de la página; la acción lo toca y entrega el archivo sola (no toques antes ese botón). Solo funciona cuando corrés en el teléfono.
+- finish {text, success}: terminar. Solo como única acción.`;
+
+function buildSystemPrompt(task, maxActions, videoHosts, opt) {
+  opt = opt || {};
+  const files = Array.isArray(opt.files) ? opt.files.filter((f) => f && f.name).slice(0, 12) : [];
+  return `Eres un agente de IA que controla un navegador web para completar tareas. Operas en un bucle iterativo: observar el estado de la página, decidir acciones, ejecutarlas y repetir hasta terminar.
+
+Tu tarea: ${task}
+
+<capacidades>
+1. Navegar sitios complejos y extraer información precisa
+2. Automatizar formularios y acciones interactivas
+3. Reunir y organizar información de varias páginas
+4. Adaptar la estrategia ante obstáculos
+</capacidades>
+
+<idioma>Responde (evaluation, memory, nextGoal y el texto de finish) en el mismo idioma que la tarea.</idioma>
+
+<entrada>
+En cada paso recibes: historial de tus pasos anteriores, estado del navegador (URL, pestañas, elementos interactivos indexados y texto visible) y, si hay visión, una captura.
+Formato de elementos: [índice]<tipo atributos>texto</tipo>. Solo los que tienen [índice] son interactivos. Los marcados con *[ son NUEVOS desde el paso anterior.
+</entrada>
+
+<reglas>
+Elementos: usa solo índices del estado actual. Si la página cambia tras una acción (sugerencias, popups), analiza los nuevos elementos antes de seguir.
+Navegación: por defecto solo ves el viewport; usa scroll para ver más. Si la página no terminó de cargar, usa wait.
+Extracción: usa extract solo si la info NO está ya en el estado; no repitas la misma extracción.
+Entradas: tras escribir en un campo puede ser necesario Enter, clic en buscar o elegir una sugerencia. Con autocompletar: escribe, ESPERA al siguiente paso y elige la sugerencia (*[).
+Filtros: si la tarea tiene criterios (precio, tipo, lugar), busca primero filtros/orden.
+Errores: cierra popups, cookies y overlays de inmediato. Si hay captcha intenta resolverlo; si no se puede en 3-4 pasos, busca alternativas o informa el límite. Ante 403/bot/rate limit no repitas la misma URL: prueba otra vía. Si llevas 3+ pasos en la misma URL sin avance, o la misma acción falla 2-3 veces, cambia de enfoque.
+Autenticación: no inicies sesión salvo que la tarea lo requiera y tengas credenciales. Si la web pide iniciar sesión, un captcha, un código o una verificación que no podés completar, usá request_human (el usuario lo hace a mano y vos seguís).
+</reglas>
+
+${opt.useOpenPage ? `<pagina_abierta>
+El usuario YA dejó abierta una página con su sesión iniciada y todo preparado: es la pestaña activa que ves en el estado. Empezá a trabajar desde ESA página, tal como está. No navegues a otro sitio ni la recargues salvo que la tarea lo pida o sea imprescindible. Si abre un enlace en otra pestaña, usá la que corresponda (focus_tab). Si hay un captcha, verificación o algo que no podés resolver, usá request_human en vez de rendirte.
+</pagina_abierta>
+` : ""}${files.length ? `<archivos_del_usuario>
+El usuario adjuntó estos archivos en el chat y podés subirlos a una web con la acción upload {index?, file}: ${files.map((f) => '"' + String(f.name).slice(0, 80) + '" (' + (f.kind || "archivo") + (f.size ? ", " + Math.round(f.size / 1048576 * 10) / 10 + " MB" : "") + (f.dur ? ", " + Math.round(f.dur) + " s" : "") + ")").join("; ")}.
+</archivos_del_usuario>
+` : ""}<sitios_de_video>
+En sitios de generación o edición de video: lanza el trabajo y, cuando esté en cola/renderizando, usa wait_for_generation (revisa cada 60 s sin gastar tokens) en lugar de observar y preguntar en cada paso. Cuando aparezca el resultado, usa save_file para guardarlo en el almacén del usuario y luego finish.${videoHosts && videoHosts.length ? "\nSitios de video/edición del usuario: " + videoHosts.join(", ") + "." : ""}
+</sitios_de_video>
+
+<formato_de_salida>
+Responde SOLO con un objeto JSON (sin texto antes ni después, sin markdown):
+{"currentState":{"evaluation":"cómo salió la última acción","memory":"lo importante a recordar (progreso, datos, enfoques probados)","nextGoal":"el próximo objetivo inmediato"},"actions":[{"action":"nombre", ...parámetros}]}
+Máximo ${maxActions} acciones por paso, se ejecutan en orden. Si la página cambia, las restantes se omiten y recibes el nuevo estado.
+Acciones que cambian la página (siempre últimas): navigate, web_search, search, back, focus_tab. click/tap se monitorea en ejecución.
+Seguras de encadenar: type_text, scroll, extract, find.
+</formato_de_salida>
+
+<acciones>
+${ACTIONS_DOC}
+</acciones>
+
+<finalizar>
+Usa finish cuando completaste la tarea, llegaste al último paso permitido o es imposible continuar. success=true solo si TODA la tarea está hecha. Pon todos los hallazgos en text. Antes de success=true: relee la tarea, verifica cada requisito contra tus resultados y que no inventaste datos (todo debe venir de páginas visitadas).
+</finalizar>
+
+<presupuesto>Al 75% de tus pasos evalúa si puedes terminar; si no, prioriza lo más valioso y consolida resultados.</presupuesto>`;
+}
+
+/* ------------------------------ detector de estancamiento (port de stall-detector) ------------------------------ */
+const NUDGES = [
+  { th: 5, m: "Parece que repites acciones parecidas. Prueba otro enfoque: otro elemento, otra ruta de navegación o usa búsqueda." },
+  { th: 8, m: "ADVERTENCIA: estás en un bucle. DEBES cambiar de enfoque: navega a otra página o usa una estrategia distinta; si no funciona, usa finish para informar el problema." },
+  { th: 12, m: "CRÍTICO: llevas muchos pasos atascado. Usa finish para informar que no se puede completar, o navega a un sitio totalmente distinto. NO repitas las mismas acciones." },
+];
+class Stall {
+  constructor() { this.actions = []; this.prints = []; this.total = 0; }
+  record(actions, fp) {
+    this.actions.push(JSON.stringify(actions.map((a) => [a.action, a.index, a.url, a.text, a.query, a.keys, a.direction]))); if (this.actions.length > 10) this.actions.shift();
+    this.prints.push(fp); if (this.prints.length > 10) this.prints.shift();
+  }
+  check() {
+    const lastA = this.actions[this.actions.length - 1];
+    const repA = this.actions.filter((x) => x === lastA).length;
+    const lastP = this.prints[this.prints.length - 1];
+    const repP = this.prints.filter((x) => x === lastP).length;
+    const rep = Math.max(repA >= 3 ? repA : 0, repP >= 3 ? repP : 0);
+    if (rep >= 3) this.total++; else this.total = Math.max(0, this.total - 1);
+    let msg = "";
+    for (const n of NUDGES) if (this.total + (rep >= 3 ? 2 : 0) >= n.th) msg = n.m;
+    return msg;
+  }
+}
+
+/* ------------------------------ teclas ------------------------------ */
+const KEYS = { enter: ["Enter", 13, "\r"], escape: ["Escape", 27], esc: ["Escape", 27], tab: ["Tab", 9], backspace: ["Backspace", 8], delete: ["Delete", 46], arrowdown: ["ArrowDown", 40], arrowup: ["ArrowUp", 38], arrowleft: ["ArrowLeft", 37], arrowright: ["ArrowRight", 39], pagedown: ["PageDown", 34], pageup: ["PageUp", 33], home: ["Home", 36], end: ["End", 35], space: [" ", 32, " "] };
+const MODS = { alt: 1, control: 2, ctrl: 2, meta: 4, command: 4, shift: 8 };
+
+/* ------------------------------ sesión de navegador ------------------------------ */
+class Browser {
+  constructor(env, emit, opts) {
+    this.env = env; this.emit = emit; this.o = opts; this.cdp = null; this.sessionId = null;
+    this.tabs = []; this.cur = 0; this.pageLevel = false; this.lastSnap = null; this.lastShot = null;
+  }
+  async open() {
+    const session = await this.env.BROWSER.acquire({ targets: true, keepAlive: 240000 });
+    this.sessionId = session.sessionId;
+    const conn = await this.env.BROWSER.connectSession(this.sessionId);
+    const resp = await conn.webSocket.fetch("https://browser-binding.invalid", { headers: { Upgrade: "websocket" } });
+    if (!resp.webSocket) throw new Error("Browser Run no devolvió WebSocket");
+    const sock = resp.webSocket; sock.accept();
+    this.cdp = new CDP(sock);
+    let pages = [];
+    try {
+      const t = await this.cdp.send("Target.getTargets");
+      pages = (t.targetInfos || []).filter((x) => x.type === "page");
+      if (!pages.length) pages = [{ targetId: (await this.cdp.send("Target.createTarget", { url: "about:blank" })).targetId }];
+    } catch (e) {
+      if (/wasn't found|not found|not supported/i.test(e.message)) this.pageLevel = true; else throw e;
+    }
+    if (this.pageLevel) this.tabs = [{ targetId: null, sid: undefined }];
+    else {
+      /* en el teléfono puede haber varias pestañas abiertas por el usuario: se toman todas y se arranca en la activa */
+      this.tabs = []; this.cur = 0;
+      for (const p of pages.slice(0, 6)) {
+        this.tabs.push(await this.attach(p.targetId));
+        if (p.agcActive) this.cur = this.tabs.length - 1;
+      }
+    }
+    for (const t of this.tabs) await this.prepare(t);
+  }
+  /* lista corta de pestañas con su URL (solo si hay más de una) */
+  async tabSummary() {
+    if (this.tabs.length < 2 || this.pageLevel) return "";
+    try {
+      const t = await this.cdp.send("Target.getTargets");
+      const by = new Map((t.targetInfos || []).map((x) => [x.targetId, x]));
+      return this.tabs.map((tb, i) => { const x = by.get(tb.targetId); return "#" + i + (i === this.cur ? "(activa)" : "") + (x && x.url ? " " + String(x.url).slice(0, 70) : ""); }).join(" | ");
+    } catch (e) { return ""; }
+  }
+  async attach(targetId) {
+    const r = await this.cdp.send("Target.attachToTarget", { targetId, flatten: true });
+    return { targetId, sid: r.sessionId };
+  }
+  async prepare(tab) {
+    const s = tab.sid;
+    await this.cdp.send("Page.enable", {}, s).catch(() => {});
+    await this.cdp.send("Runtime.enable", {}, s).catch(() => {});
+    await this.cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: OVERRIDE_OPEN_JS }, s).catch(() => {});
+    await this.cdp.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false }, s).catch(() => {});
+  }
+  get sid() { return this.tabs[this.cur] && this.tabs[this.cur].sid; }
+  send(m, p, t) { return this.cdp.send(m, p || {}, this.sid, t); }
+  async ev(expr, awaitPromise = false) {
+    const r = await this.send("Runtime.evaluate", { expression: expr, returnByValue: true, awaitPromise, timeout: 20000 }, 30000);
+    if (r.exceptionDetails) throw new Error((r.exceptionDetails.exception && r.exceptionDetails.exception.description) || r.exceptionDetails.text || "error en la página");
+    return r.result ? r.result.value : undefined;
+  }
+  async url() { try { return await this.ev("location.href"); } catch (e) { return ""; } }
+  async waitLoad(max = 15000) {
+    const t0 = Date.now();
+    while (Date.now() - t0 < max) {
+      try { if ((await this.ev("document.readyState")) === "complete") break; } catch (e) {}
+      await sleep(300);
+    }
+    await sleep(600);
+  }
+  async snapshot() {
+    for (let i = 0; i < 3; i++) {
+      try { this.lastSnap = await this.ev(SNAPSHOT_JS); return this.lastSnap; }
+      catch (e) { if (i === 2) throw e; await sleep(700); }
+    }
+  }
+  async shot(full = false) {
+    const r = await this.send("Page.captureScreenshot", { format: "jpeg", quality: 45, captureBeyondViewport: !!full }, 30000);
+    this.lastShot = r.data; return r.data;
+  }
+  async close() {
+    try { this.cdp && this.cdp.close(); } catch (e) {}
+    try { if (this.sessionId) await this.env.BROWSER.closeSession(this.sessionId); } catch (e) {}
+  }
+  async pageText(limit) {
+    const t = await this.ev("(document.body?document.body.innerText:'').replace(/[ \\t]+/g,' ').replace(/\\n{3,}/g,'\\n\\n').trim()");
+    return { text: String(t || "").slice(0, limit), total: String(t || "").length };
+  }
+  async elCenter(index) {
+    return this.ev(`(() => { const e = document.querySelector('[data-agc="${+index}"]'); if (!e) return null; e.scrollIntoView({block:'center',inline:'center'}); const r = e.getBoundingClientRect(); return {x:r.left+r.width/2,y:r.top+r.height/2,tag:e.tagName.toLowerCase()}; })()`);
+  }
+  async click(x, y, count = 1) {
+    await this.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+    for (let i = 1; i <= count; i++) {
+      await this.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: i });
+      await this.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: i });
+    }
+  }
+  async pressKey(spec) {
+    const parts = String(spec).split("+").map((s) => s.trim()).filter(Boolean);
+    const main = parts.pop() || "Enter";
+    let modifiers = 0;
+    parts.forEach((p) => { modifiers |= MODS[p.toLowerCase()] || 0; });
+    const k = KEYS[main.toLowerCase()];
+    const key = k ? k[0] : main;
+    const code = k ? k[1] : main.length === 1 ? main.toUpperCase().charCodeAt(0) : 0;
+    const text = k ? k[2] : main.length === 1 && !(modifiers & 6) ? main : undefined;
+    const base = { key, windowsVirtualKeyCode: code, nativeVirtualKeyCode: code, modifiers };
+    await this.send("Input.dispatchKeyEvent", { type: text ? "keyDown" : "rawKeyDown", ...base, text });
+    await this.send("Input.dispatchKeyEvent", { type: "keyUp", ...base });
+  }
+}
+
+/* ------------------------------ ejecución de acciones ------------------------------ */
+const PAGE_CHANGING = new Set(["navigate", "web_search", "search", "back", "focus_tab", "new_tab", "close_tab"]);
+function searchUrl(q, engine) {
+  const e = encodeURIComponent(q);
+  if (engine === "duckduckgo") return "https://duckduckgo.com/?q=" + e;
+  if (engine === "bing") return "https://www.bing.com/search?q=" + e;
+  return "https://www.google.com/search?q=" + e + "&udm=14";
+}
+
+async function execAction(b, a, ctx) {
+  const name = a.action;
+  const ok = (text, extra) => ({ ok: true, text, ...(extra || {}) });
+  const fail = (text) => ({ ok: false, text });
+  const needIdx = () => { if (!Number.isFinite(+a.index)) throw new Error("falta 'index'"); return +a.index; };
+  const guardUrl = (u) => {
+    const s = safeHttpUrl(u, b.env);
+    if (!s) throw new Error("URL inválida (solo https://)");
+    if (!hostAllowed(s, ctx.allowed)) throw new Error("dominio no permitido: " + hostOf(s));
+    return s;
+  };
+  switch (name) {
+    case "navigate": {
+      const u = guardUrl(a.url);
+      const r = await b.send("Page.navigate", { url: u }, 30000);
+      if (r.errorText) throw new Error("no se pudo abrir: " + r.errorText);
+      await b.waitLoad();
+      return ok("navegó a " + u);
+    }
+    case "web_search": case "search": {
+      if (!a.query) throw new Error("falta 'query'");
+      const u = searchUrl(String(a.query), a.engine);
+      await b.send("Page.navigate", { url: u }, 30000); await b.waitLoad();
+      return ok("buscó '" + a.query + "' en " + (a.engine || "google"));
+    }
+    case "back": {
+      const h = await b.send("Page.getNavigationHistory");
+      if (h.currentIndex > 0) await b.send("Page.navigateToHistoryEntry", { entryId: h.entries[h.currentIndex - 1].id });
+      else throw new Error("no hay página anterior");
+      await b.waitLoad(); return ok("volvió atrás");
+    }
+    case "tap": {
+      if (Number.isFinite(+a.coordinateX) && Number.isFinite(+a.coordinateY)) { await b.click(+a.coordinateX, +a.coordinateY, a.clickCount || 1); await sleep(800); return ok("clic en (" + a.coordinateX + "," + a.coordinateY + ")"); }
+      const idx = needIdx();
+      const c = await b.elCenter(idx);
+      if (!c) throw new Error("el elemento [" + idx + "] ya no existe (la página cambió)");
+      const before = await b.url();
+      await b.click(c.x, c.y, clamp(a.clickCount || 1, 1, 3));
+      await sleep(900);
+      const after = await b.url();
+      if (after !== before) await b.waitLoad(8000);
+      return ok("clic en [" + idx + "]" + (after !== before ? " → " + after : ""));
+    }
+    case "type_text": {
+      const idx = needIdx(); const text = String(a.text ?? "");
+      const c = await b.elCenter(idx);
+      if (!c) throw new Error("el elemento [" + idx + "] ya no existe");
+      await b.click(c.x, c.y, 1);
+      await b.ev(`(() => { const e = document.querySelector('[data-agc="${idx}"]'); if (!e) return; e.focus(); ${a.clearFirst === false ? "" : "if (e.select) e.select(); else if (e.isContentEditable) document.execCommand('selectAll');"} })()`);
+      if (a.clearFirst !== false) await b.pressKey("Backspace");
+      await b.send("Input.insertText", { text: text.replace(/\n$/, "") });
+      if (a.pressEnter || /\n$/.test(text)) { await b.pressKey("Enter"); await sleep(900); }
+      else await sleep(400);
+      return ok("escribió en [" + idx + "]: " + text.slice(0, 60));
+    }
+    case "press_keys": {
+      if (!a.keys) throw new Error("falta 'keys'");
+      await b.pressKey(a.keys); await sleep(700); return ok("teclas: " + a.keys);
+    }
+    case "scroll": {
+      const dir = a.direction === "up" ? -1 : 1;
+      const r = await b.ev(`(() => { const idx=${Number.isFinite(+a.index) ? +a.index : "null"}; const el = idx!==null ? document.querySelector('[data-agc="'+idx+'"]') : null; const px = ${Number.isFinite(+a.amount) ? +a.amount : "null"}; const pg = ${Number.isFinite(+a.pages) ? +a.pages : "null"}; const de = document.scrollingElement||document.documentElement; const h = el ? el.clientHeight : innerHeight; const d = ${dir} * (px !== null ? px : h * (pg !== null ? pg : 0.9)); if (el) el.scrollBy(0, d); else window.scrollBy(0, d); const t = el || de; return {y:Math.round(t.scrollTop), h:t.scrollHeight, c:t.clientHeight}; })()`);
+      await sleep(400);
+      return ok("scroll " + (dir > 0 ? "abajo" : "arriba") + " → " + r.y + "/" + (r.h - r.c) + "px" + (r.y + r.c >= r.h - 4 ? " (final de la página)" : ""));
+    }
+    case "scroll_to": {
+      const f = await b.ev(`(() => { const t = ${JSON.stringify(String(a.text || "").toLowerCase())}; if (!t) return false; const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT); let n; while ((n = w.nextNode())) { if (n.nodeValue.toLowerCase().includes(t)) { n.parentElement.scrollIntoView({block:'center'}); return true; } } return false; })()`);
+      if (!f) throw new Error("no encontré ese texto en la página");
+      await sleep(300); return ok("desplazó hasta '" + a.text + "'");
+    }
+    case "find": {
+      const q = String(a.query || "").toLowerCase().split(/\s+/).filter(Boolean);
+      const snap = b.lastSnap || (await b.snapshot());
+      const hits = snap.elements.filter((e) => q.some((w) => (e.text + " " + e.tag + " " + e.attrs).toLowerCase().includes(w))).slice(0, 25);
+      return ok(hits.length ? hits.map((e) => "[" + e.i + "]<" + e.tag + ">" + e.text).join("\n") : "sin coincidencias para '" + a.query + "'");
+    }
+    case "list_options": {
+      const idx = needIdx();
+      const o = await b.ev(`(() => { const e = document.querySelector('[data-agc="${idx}"]'); if (!e || !e.options) return null; return [...e.options].map((o,i)=>i+': '+o.text+' (value='+o.value+')'); })()`);
+      if (!o) throw new Error("[" + idx + "] no es un <select>");
+      return ok(o.join("\n"));
+    }
+    case "select": case "pick_option": {
+      const idx = needIdx(); const want = String(a.optionText ?? a.value ?? "");
+      const r = await b.ev(`(() => { const e = document.querySelector('[data-agc="${idx}"]'); if (!e || !e.options) return null; const w = ${JSON.stringify(want)}.toLowerCase(); let i = [...e.options].findIndex(o => o.value.toLowerCase() === w || o.text.trim().toLowerCase() === w); if (i < 0) i = [...e.options].findIndex(o => o.text.toLowerCase().includes(w)); if (i < 0) return false; e.selectedIndex = i; e.dispatchEvent(new Event('input',{bubbles:true})); e.dispatchEvent(new Event('change',{bubbles:true})); return e.options[i].text; })()`);
+      if (r === null) throw new Error("[" + idx + "] no es un <select>");
+      if (r === false) throw new Error("no encontré la opción '" + want + "'");
+      await sleep(500); return ok("eligió '" + r + "'");
+    }
+    case "extract": case "extract_structured": case "read_page": {
+      const lim = clamp(a.maxContentLength || (name === "read_page" ? 9000 : 6000), 1000, 14000);
+      const t = await b.pageText(lim);
+      return ok((a.goal ? "[objetivo: " + a.goal + "]\n" : "") + t.text + (t.total > lim ? "\n…(recortado " + lim + "/" + t.total + " caracteres)" : ""), { big: true });
+    }
+    case "capture": {
+      const d = await b.shot(!!a.fullPage);
+      ctx.emit({ type: "shot", b64: d });
+      return ok("captura tomada" + (ctx.vision ? " (la verás en el próximo estado)" : ""), { shotTaken: true });
+    }
+    case "new_tab": {
+      const u = guardUrl(a.url);
+      const r = await b.cdp.send("Target.createTarget", { url: u }, undefined);
+      const tab = await b.attach(r.targetId); await b.prepare(tab);
+      b.tabs.push(tab); b.cur = b.tabs.length - 1; await b.waitLoad();
+      return ok("pestaña nueva #" + b.cur + " → " + u);
+    }
+    case "focus_tab": {
+      const i = clamp(a.tabIndex, 0, b.tabs.length - 1);
+      b.cur = i; await b.cdp.send("Target.activateTarget", { targetId: b.tabs[i].targetId }).catch(() => {});
+      return ok("pestaña activa #" + i);
+    }
+    case "close_tab": {
+      if (b.tabs.length < 2) throw new Error("no se puede cerrar la única pestaña");
+      const i = Number.isFinite(+a.tabIndex) ? clamp(a.tabIndex, 0, b.tabs.length - 1) : b.cur;
+      await b.cdp.send("Target.closeTarget", { targetId: b.tabs[i].targetId }).catch(() => {});
+      b.tabs.splice(i, 1);
+      if (i < b.cur) b.cur--;
+      b.cur = clamp(b.cur, 0, b.tabs.length - 1);
+      await b.cdp.send("Target.activateTarget", { targetId: b.tabs[b.cur].targetId }).catch(() => {});
+      return ok("pestaña cerrada; activa #" + b.cur);
+    }
+    case "wait": {
+      const s = clamp(a.seconds ?? 3, 1, 30); await ctx.sleepAlive(s * 1000); return ok("esperó " + s + " s");
+    }
+    case "wait_for_generation": return waitForGeneration(b, a, ctx);
+    case "save_file": {
+      let url = a.url;
+      const snap = b.lastSnap || (await b.snapshot());
+      if (!url) url = (snap.videos[0] && snap.videos[0].src) || snap.downloads[0];
+      if (!url) throw new Error("no hay video ni enlace de descarga visible; indica 'url'");
+      try { url = new URL(url, snap.url).toString(); } catch (e) { throw new Error("URL inválida"); }
+      let name = String(a.name || "").replace(/[^\w.\- ]+/g, "_").slice(0, 80);
+      if (!name) { try { name = decodeURIComponent(new URL(url).pathname.split("/").pop() || ""); } catch (e) {} name = (name || "archivo-" + Date.now()).slice(0, 80); }
+      if (/^blob:/i.test(url) || /^data:/i.test(url)) {
+        const r = await b.ev(`(async () => { const r = await fetch(${JSON.stringify(url)}); const buf = await r.arrayBuffer(); if (buf.byteLength > 12*1024*1024) return {err:'archivo blob mayor a 12 MB'}; let s=''; const u=new Uint8Array(buf); for (let i=0;i<u.length;i+=32768) s+=String.fromCharCode.apply(null,u.subarray(i,i+32768)); return {b64: btoa(s), mime: r.headers.get('content-type')||'application/octet-stream', size: buf.byteLength}; })()`, true);
+        if (r.err) throw new Error(r.err);
+        ctx.emit({ type: "filedata", name, mime: r.mime, size: r.size, b64: r.b64 });
+        return ok("archivo blob enviado al almacén: " + name + " (" + Math.round(r.size / 1024) + " KB)");
+      }
+      const safe = safeHttpUrl(url, b.env);
+      if (!safe) throw new Error("solo se pueden guardar URLs https://");
+      ctx.emit({ type: "file", url: safe, name });
+      return ok("archivo enviado al almacén: " + name + " ← " + safe.slice(0, 100));
+    }
+    case "request_human": {
+      if (!b.env.HUMAN_BEGIN || !b.env.HUMAN_DONE) return fail("request_human solo funciona cuando corrés en el teléfono; intentá otra vía o terminá con finish explicando qué falta");
+      const reason = String(a.reason || a.text || "hace falta que intervengas en la página").slice(0, 300);
+      ctx.emit({ type: "human", phase: "start", reason });
+      await b.env.HUMAN_BEGIN(reason);
+      const t0 = Date.now(); let done = false;
+      while (Date.now() - t0 < 15 * 60000) {
+        await ctx.sleepAlive(2000);
+        if (await b.env.HUMAN_DONE()) { done = true; break; }
+      }
+      ctx.emit({ type: "human", phase: done ? "end" : "timeout" });
+      if (!done) { try { await b.env.HUMAN_END(); } catch (e) {} return fail("pasaron 15 min sin que el usuario devolviera el control"); }
+      await sleep(900);
+      return ok("el usuario terminó su parte y devolvió el control; seguí desde la página actual");
+    }
+    case "upload": {
+      if (!b.env.UPLOAD_ARM) return fail("upload solo funciona cuando corrés en el teléfono");
+      const fname = String(a.file || a.name || "").trim();
+      if (!fname) throw new Error("falta 'file' (nombre exacto del archivo adjunto)");
+      const arm = await b.env.UPLOAD_ARM(fname);
+      if (!arm || !arm.ok) throw new Error((arm && arm.error) || "no encuentro ese archivo entre los adjuntos del chat");
+      const idx = needIdx();
+      const c = await b.elCenter(idx);
+      if (!c) { await b.env.UPLOAD_DISARM(); throw new Error("el elemento [" + idx + "] ya no existe"); }
+      await b.click(c.x, c.y, 1);
+      await sleep(1500);
+      const used = await b.env.UPLOAD_USED();
+      if (!used) { await b.env.UPLOAD_DISARM(); throw new Error("ese elemento no abrió un selector de archivos; usá el índice del botón o campo de 'subir archivo'"); }
+      await sleep(1500);
+      return ok("archivo '" + fname + "' entregado a la página; verificá que aparezca cargado");
+    }
+    default: return fail("acción desconocida: " + name);
+  }
+}
+
+/* Espera inteligente: revisa cada pollSec s sin llamar al LLM; despierta solo si cambia la huella de la página */
+async function waitForGeneration(b, a, ctx) {
+  const pollSec = clamp(a.pollSec ?? ctx.pollSec ?? 60, 10, 300);
+  const maxMs = clamp(a.maxMinutes ?? 20, 1, 30) * 60000;
+  const base = await b.snapshot();
+  const baseFp = genFingerprint(base);
+  const hadVideo = base.videos.length + base.downloads.length;
+  const t0 = Date.now(); let polls = 0;
+  ctx.emit({ type: "wait", phase: "start", pollSec, maxMin: Math.round(maxMs / 60000) });
+  while (Date.now() - t0 < maxMs) {
+    await ctx.sleepAlive(pollSec * 1000, (left) => ctx.emit({ type: "wait", phase: "tick", leftSec: left, polls }));
+    polls++;
+    let snap;
+    try { snap = await b.snapshot(); } catch (e) { continue; }
+    const fp = genFingerprint(snap);
+    const nowVideo = snap.videos.length + snap.downloads.length;
+    const m = /(error|failed|falló|fallo|no se pudo|try again|rate limit|límite|limit reached|queue is full)/i.exec(snap.text.slice(0, 3000));
+    if (fp !== baseFp || nowVideo > hadVideo) {
+      ctx.emit({ type: "wait", phase: "wake", polls });
+      return { ok: true, text: "la página cambió tras " + polls + " revisión(es) de " + pollSec + " s" + (nowVideo > hadVideo ? " — apareció un video o enlace de descarga" : "") + (m ? " — ojo: aparece '" + m[0] + "'" : "") };
+    }
+  }
+  ctx.emit({ type: "wait", phase: "timeout", polls });
+  return { ok: true, text: "pasaron " + Math.round(maxMs / 60000) + " min sin cambios en la página (" + polls + " revisiones). Decide si seguir esperando, reintentar o informar." };
+}
+
+/* ------------------------------ parseo de la salida del LLM ------------------------------ */
+function parseAgentJson(txt) {
+  let s = String(txt || "").trim();
+  s = s.replace(/<think>[\s\S]*?<\/think>/gi, "");
+  const fence = /```(?:json)?\s*([\s\S]*?)```/i.exec(s);
+  if (fence) s = fence[1];
+  const i = s.indexOf("{"), j = s.lastIndexOf("}");
+  if (i < 0 || j <= i) throw new Error("la respuesta no contiene JSON");
+  const o = JSON.parse(s.slice(i, j + 1));
+  const cs = o.currentState || o.current_state || {};
+  let actions = o.actions || o.action || [];
+  if (!Array.isArray(actions)) actions = [actions];
+  actions = actions.filter((a) => a && typeof a === "object").map((a) => {
+    if (!a.action) { const k = Object.keys(a)[0]; if (k && typeof a[k] === "object") return { action: k, ...a[k] }; }
+    if (a.action === "done") a.action = "finish";
+    if (a.action === "click") a.action = "tap";
+    if (a.action === "input_text") a.action = "type_text";
+    if (a.action === "go_to_url") a.action = "navigate";
+    return a;
+  });
+  return { evaluation: String(cs.evaluation || ""), memory: String(cs.memory || ""), nextGoal: String(cs.nextGoal || cs.next_goal || ""), actions };
+}
+
+/* ------------------------------ bucle del agente ------------------------------ */
+async function runAgent(body, env, emit, signal) {
+  const brain = body.brain;
+  const task = String(body.task || "").trim();
+  if (!task) throw new Error("falta la tarea");
+  const stepLimit = clamp(body.maxSteps ?? 25, 1, 80);
+  const maxActions = clamp(body.actionsPerStep ?? 5, 1, 12);
+  const pollSec = clamp(body.pollSec ?? 60, 10, 300);
+  const vision = !!body.vision;
+  const allowed = Array.isArray(body.allowedDomains) ? body.allowedDomains.filter(Boolean) : [];
+  const videoHosts = (Array.isArray(body.videoHosts) ? body.videoHosts : []).map((x) => String(x).toLowerCase()).slice(0, 20);
+  let aborted = false;
+  signal && signal.addEventListener("abort", () => { aborted = true; });
+  const ctx = {
+    emit, allowed, vision, pollSec,
+    sleepAlive: async (ms, onTick) => {
+      let left = ms, since = 0;
+      while (left > 0 && !aborted) {
+        const chunk = Math.min(left, 1000);
+        await sleep(chunk); left -= chunk; since += chunk;
+        if (since >= 15000 || left <= 0) { since = 0; emit({ type: "ping" }); onTick && onTick(Math.round(left / 1000)); }
+      }
+      if (aborted) throw new Error("detenido por el usuario");
+    },
+  };
+  const b = new Browser(env, emit, { vision });
+  const stall = new Stall();
+  const usage = { in: 0, out: 0, calls: 0 };
+  const history = [];
+  let consecutiveFailures = 0;
+  let nudge = "";
+  let startedUrl = body.startUrl && safeHttpUrl(body.startUrl, env);
+  emit({ type: "start", task, stepLimit, pollSec, version: VERSION });
+  try {
+    await b.open();
+    emit({ type: "status", text: "navegador listo" });
+    if (body.startUrl && !startedUrl) emit({ type: "status", text: "la página inicial debe empezar por https:// — se ignora y se empieza en blanco" });
+    if (startedUrl) {
+      if (!hostAllowed(startedUrl, allowed)) throw new Error("la URL inicial no está en los dominios permitidos");
+      await b.send("Page.navigate", { url: startedUrl }, 30000).catch(() => {}); await b.waitLoad();
+    }
+    const system = buildSystemPrompt(task, maxActions, videoHosts);
+    for (let step = 1; step <= stepLimit && !aborted; step++) {
+      const snap = await b.snapshot();
+      /* dominios permitidos: si se salió, volver */
+      if (allowed.length && snap.url.startsWith("http") && !hostAllowed(snap.url, allowed)) {
+        emit({ type: "status", text: "dominio no permitido (" + hostOf(snap.url) + "), volviendo" });
+        await b.send("Page.navigate", { url: startedUrl || "about:blank" }).catch(() => {}); await b.waitLoad();
+        history.push({ step, note: "Salió a un dominio no permitido y fue devuelta a la página anterior." });
+        continue;
+      }
+      emit({ type: "state", step, url: snap.url, title: snap.title, elements: snap.elements.length });
+      const fp = strHash(snap.url + "|" + snap.elements.length + "|" + strHash(snap.text.slice(0, 1500)) + "|" + snap.scrollY);
+      /* texto de estado */
+      const hostNow = hostOf(snap.url);
+      const isVideoSite = videoHosts.some((h) => hostNow === h || hostNow.endsWith("." + h));
+      const left = stepLimit - step + 1;
+      let user = "<tarea>" + task + "</tarea>\n";
+      if (history.length) {
+        user += "<historial>\n" + history.slice(-8).map((h, k, arr) => {
+          const last = k === arr.length - 1;
+          if (h.note) return "Paso " + h.step + ": " + h.note;
+          return "Paso " + h.step + ": objetivo=" + (h.nextGoal || "-") + " | memoria=" + (h.memory || "-") + "\n  acciones: " + h.results.map((r) => (r.ok ? "OK " : "FALLÓ ") + r.name + ": " + (last || !r.big ? r.text.slice(0, last ? 6500 : 300) : "(contenido extraído)")).join(" ; ");
+        }).join("\n") + "\n</historial>\n";
+      }
+      user += "<estado_del_navegador>\nURL actual: " + snap.url + "\nTítulo: " + snap.title + "\nPestañas: " + b.tabs.map((t, i) => "#" + i + (i === b.cur ? "(activa)" : "")).join(" ") + "\nScroll: " + snap.scrollY + "/" + Math.max(0, snap.scrollH - snap.vh) + "px" + (snap.scrollY + snap.vh >= snap.scrollH - 4 ? " (final)" : "") + "\n";
+      if (snap.videos.length) user += "Videos en la página: " + snap.videos.map((v) => v.src.slice(0, 120) + (v.dur ? " (" + Math.round(v.dur) + "s)" : "")).join(" | ") + "\n";
+      if (snap.downloads.length) user += "Enlaces de descarga: " + snap.downloads.join(" | ").slice(0, 400) + "\n";
+      user += "Elementos interactivos:\n" + fmtElements(snap) + "\nTexto visible de la página:\n" + snap.text.slice(0, 3500) + (snap.textLen > 3500 ? "\n…(usa extract para ver el resto)" : "") + "\n</estado_del_navegador>\n";
+      if (isVideoSite) user += "<nota>Estás en un sitio de generación/edición de video. Si el trabajo está en cola o renderizando, usa wait_for_generation.</nota>\n";
+      user += "<presupuesto>Paso " + step + " de " + stepLimit + (left <= Math.ceil(stepLimit * 0.25) ? " — QUEDAN POCOS PASOS: consolida y usa finish" : "") + "</presupuesto>\n";
+      if (nudge) { user += "<alerta>" + nudge + "</alerta>\n"; }
+      let content = user;
+      if (vision) { try { const d = await b.shot(false); emit({ type: "shot", b64: d }); content = [{ type: "text", text: user }, { type: "image", b64: d, mime: "image/jpeg" }]; } catch (e) {} }
+      else if (step === 1 || step % 3 === 0) { try { emit({ type: "shot", b64: await b.shot(false) }); } catch (e) {} }
+
+      /* LLM */
+      let parsed;
+      try {
+        const r = await callLLM(brain, [{ role: "system", content: system }, { role: "user", content }], { maxTokens: 1800 }, env);
+        usage.in += r.usage.in; usage.out += r.usage.out; usage.calls++;
+        emit({ type: "usage", in: usage.in, out: usage.out, calls: usage.calls });
+        try { parsed = parseAgentJson(r.text); }
+        catch (pe) {
+          const r2 = await callLLM(brain, [{ role: "system", content: system }, { role: "user", content }, { role: "assistant", content: r.text.slice(0, 1500) }, { role: "user", content: "Tu respuesta no fue JSON válido (" + pe.message + "). Responde SOLO con el objeto JSON pedido." }], { maxTokens: 1800 }, env);
+          usage.in += r2.usage.in; usage.out += r2.usage.out; usage.calls++;
+          parsed = parseAgentJson(r2.text);
+        }
+      } catch (e) {
+        consecutiveFailures++;
+        emit({ type: "error_step", step, message: String(e.message || e) });
+        history.push({ step, note: "Error del modelo: " + String(e.message || e).slice(0, 200) });
+        if (consecutiveFailures >= 5) throw new Error("demasiados fallos seguidos: " + String(e.message || e));
+        if (/LLM 401|LLM 403/.test(String(e.message))) throw new Error("la clave del cerebro fue rechazada: " + String(e.message).slice(0, 160));
+        await sleep(1200); continue;
+      }
+      emit({ type: "thought", step, evaluation: parsed.evaluation, memory: parsed.memory, nextGoal: parsed.nextGoal });
+      if (!parsed.actions.length) {
+        consecutiveFailures++;
+        history.push({ step, note: "No devolviste acciones. Debes devolver al menos una." });
+        if (consecutiveFailures >= 5) throw new Error("el modelo no devuelve acciones");
+        continue;
+      }
+      /* finish solo y único */
+      const fin = parsed.actions.find((a) => a.action === "finish");
+      if (fin) {
+        emit({ type: "done", success: fin.success !== false, text: String(fin.text || ""), steps: step, usage });
+        return;
+      }
+      const acts = parsed.actions.slice(0, maxActions);
+      const results = []; let anyOk = false;
+      const urlBefore = snap.url;
+      for (let k = 0; k < acts.length && !aborted; k++) {
+        const a = acts[k];
+        emit({ type: "action", step, n: k + 1, action: a.action, args: Object.fromEntries(Object.entries(a).filter(([x]) => x !== "action").map(([x, v]) => [x, typeof v === "string" ? v.slice(0, 120) : v])) });
+        let res;
+        try { res = await execAction(b, a, ctx); }
+        catch (e) { if (aborted) throw e; res = { ok: false, text: String(e.message || e) }; }
+        results.push({ name: a.action, ok: res.ok, text: res.text, big: !!res.big });
+        emit({ type: "result", step, n: k + 1, ok: res.ok, text: res.text.slice(0, 400) });
+        if (res.ok) anyOk = true; else break;
+        if (PAGE_CHANGING.has(a.action)) break;
+        if (k < acts.length - 1) { const u = await b.url(); if (u !== urlBefore) { results.push({ name: "(auto)", ok: true, text: "la página cambió; acciones restantes omitidas" }); break; } }
+      }
+      consecutiveFailures = anyOk ? 0 : consecutiveFailures + 1;
+      if (consecutiveFailures >= 5) throw new Error("5 pasos seguidos sin ninguna acción exitosa");
+      history.push({ step, nextGoal: parsed.nextGoal, memory: parsed.memory, results });
+      const after = await b.snapshot().catch(() => snap);
+      stall.record(acts, strHash(after.url + "|" + after.elements.length + "|" + strHash(after.text.slice(0, 1500)) + "|" + after.scrollY));
+      nudge = stall.check();
+      if (nudge) emit({ type: "status", text: "posible bucle detectado: se avisa al modelo" });
+    }
+    if (aborted) throw new Error("detenido por el usuario");
+    emit({ type: "done", success: false, text: "Se alcanzó el límite de " + stepLimit + " pasos sin terminar la tarea.", steps: stepLimit, usage });
+  } finally {
+    await b.close();
+  }
+}
+
+/* ------------------------------ servidor ------------------------------ */
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: corsHeaders(env, request) });
+    if (url.pathname === "/" || url.pathname === "/health") {
+      return json(env, request, { ok: true, name: "AGC video autónomo", version: VERSION, browser: !!env.BROWSER, accessKeyConfigured: !!env.ACCESS_KEY, authorized: authOk(env, request) });
+    }
+    if (!authOk(env, request)) return json(env, request, { error: env.ACCESS_KEY ? "clave de acceso incorrecta" : "falta configurar el secreto ACCESS_KEY en el Worker" }, 401);
+
+    if (url.pathname === "/llm" && request.method === "POST") {
+      try {
+        const b = await request.json();
+        const r = await callLLM(b.brain, b.messages || [], { maxTokens: clamp(b.maxTokens || 1500, 16, 4000), temperature: b.temperature }, env);
+        return json(env, request, r);
+      } catch (e) { return json(env, request, { error: String(e.message || e) }, 502); }
+    }
+
+    if (url.pathname === "/proxy" && request.method === "GET") {
+      const u = safeHttpUrl(url.searchParams.get("u") || "", env);
+      if (!u) return json(env, request, { error: "URL inválida" }, 400);
+      const h = hostOf(u);
+      if (/^(localhost|127\.|10\.|192\.168\.|169\.254\.|0\.|\[)/.test(h) && env.DEV !== "1") return json(env, request, { error: "destino no permitido" }, 400);
+      try {
+        const r = await fetch(u, { headers: { "user-agent": "Mozilla/5.0 (AGC)" }, redirect: "follow" });
+        if (!r.ok) return json(env, request, { error: "el sitio respondió " + r.status }, 502);
+        const hd = new Headers(corsHeaders(env, request));
+        hd.set("content-type", r.headers.get("content-type") || "application/octet-stream");
+        const len = r.headers.get("content-length"); if (len) hd.set("content-length", len);
+        return new Response(r.body, { status: 200, headers: hd });
+      } catch (e) { return json(env, request, { error: String(e.message || e) }, 502); }
+    }
+
+    if (url.pathname === "/run" && request.method === "POST") {
+      let body;
+      try { body = await request.json(); } catch (e) { return json(env, request, { error: "JSON inválido" }, 400); }
+      if (!env.BROWSER) return json(env, request, { error: "falta el binding BROWSER (Browser) en el Worker" }, 500);
+      const { readable, writable } = new TransformStream();
+      const w = writable.getWriter(); const enc = new TextEncoder();
+      const ac = new AbortController();
+      let closed = false;
+      const emit = (o) => {
+        if (closed) return;
+        const line = o.type === "ping" ? ": ping\n\n" : "data: " + JSON.stringify(o) + "\n\n";
+        w.write(enc.encode(line)).catch(() => { closed = true; ac.abort(); });
+      };
+      request.signal && request.signal.addEventListener("abort", () => { closed = true; ac.abort(); });
+      const job = (async () => {
+        try { await runAgent(body, env, emit, ac.signal); }
+        catch (e) { emit({ type: "error", message: String(e.message || e) }); }
+        finally { closed = true; try { await w.close(); } catch (e) {} }
+      })();
+      ctx && ctx.waitUntil && ctx.waitUntil(job);
+      return new Response(readable, { headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache, no-transform", "x-accel-buffering": "no", ...corsHeaders(env, request) } });
+    }
+    return json(env, request, { error: "ruta no encontrada" }, 404);
+  },
+};
+
